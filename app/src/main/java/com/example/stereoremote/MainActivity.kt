@@ -11,7 +11,10 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.*
 import org.json.JSONArray
 import org.json.JSONObject
@@ -31,6 +34,8 @@ class MainActivity : Activity() {
     private var external = false
     private var lastTitle = ""
     private var modeBtn: Button? = null
+    private var dspBtn: Button? = null
+    private var dsp = 0
     private var reloadTracks: (() -> Unit)? = null
 
     private lateinit var nsd: NsdManager
@@ -51,6 +56,16 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(32), dp(16), dp(16))
         }
+        l.addView(
+            TextView(this).apply {
+                text = "Created by Amilcar\nPowered by Tio Claudio"
+                textSize = 13f
+                gravity = Gravity.CENTER
+                setTextColor(0xFF666666.toInt())
+                setPadding(0, 0, 0, dp(8))
+            },
+            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+        )
         setContentView(l)
         return l
     }
@@ -59,11 +74,15 @@ class MainActivity : Activity() {
 
     override fun onCreate(b: android.os.Bundle?) {
         super.onCreate(b)
-        showHome()
+        val active = RemoteService.activeHost
+        if (active != null) { host = active; showControls() } else showHome()
     }
 
     override fun onDestroy() { stopAll(); super.onDestroy() }
-    @Deprecated("") override fun onBackPressed() { if (screen != "home") showHome() else super.onBackPressed() }
+    @Deprecated("") override fun onBackPressed() {
+        if (screen == "controls") stopService(Intent(this, RemoteService::class.java))
+        if (screen != "home") showHome() else super.onBackPressed()
+    }
 
     private fun stopAll() { polling = false; stopDiscovery() }
 
@@ -119,6 +138,8 @@ class MainActivity : Activity() {
     // ---------- Remote: find player ----------
     private fun showRemoteSetup() {
         screen = "setup"
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
         val r = root()
         r.addView(label("Remote mode", 24f))
         r.addView(label("Searching for players on Wi-Fi… tap one to connect:"))
@@ -142,6 +163,7 @@ class MainActivity : Activity() {
         host = ip
         getSharedPreferences("p", 0).edit().putString("host", ip).apply()
         stopDiscovery()
+        startForegroundService(Intent(this, RemoteService::class.java).putExtra("host", host))
         showControls()
     }
 
@@ -171,12 +193,10 @@ class MainActivity : Activity() {
     }
 
     private fun resolveNext() {
-        val s: NsdServiceInfo
-        synchronized(resolveQ) {
-            if (resolving) return
-            s = resolveQ.poll() ?: return
-            resolving = true
+        val s: NsdServiceInfo? = synchronized(resolveQ) {
+            if (resolving) null else resolveQ.poll()?.also { resolving = true }
         }
+        if (s == null) return
         @Suppress("DEPRECATION")
         nsd.resolveService(s, object : NsdManager.ResolveListener {
             override fun onResolveFailed(i: NsdServiceInfo, e: Int) = resolved()
@@ -197,6 +217,8 @@ class MainActivity : Activity() {
         titleTv = label("Connecting…", 20f).also { r.addView(it) }
         modeBtn = btn("Source…") { http("/mode?external=${if (external) 0 else 1}") { reloadTracks?.invoke() } }
             .also { r.addView(it) }
+        dspBtn = btn("MP3 restore…") { http("/dsp?level=${(dsp + 1) % 4}") }
+            .also { r.addView(it) }
 
         seek = SeekBar(this).also { sb ->
             sb.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
@@ -209,8 +231,9 @@ class MainActivity : Activity() {
 
         val row = LinearLayout(this)
         row.addView(btn("⏮") { http("/prev") }, LinearLayout.LayoutParams(0, dp(64), 1f))
-        playBtn = btn("▶") { http(if (playing) "/pause" else "/play") }
-        row.addView(playBtn, LinearLayout.LayoutParams(0, dp(64), 1f))
+        val pb = btn("▶") { http(if (playing) "/pause" else "/play") }
+        playBtn = pb
+        row.addView(pb, LinearLayout.LayoutParams(0, dp(64), 1f))
         row.addView(btn("⏭") { http("/next") }, LinearLayout.LayoutParams(0, dp(64), 1f))
         r.addView(row)
 
@@ -249,6 +272,9 @@ class MainActivity : Activity() {
             val j = JSONObject(t)
             playing = j.getBoolean("playing")
             external = j.optBoolean("external")
+            dsp = j.optInt("dsp")
+            dspBtn?.text = "MP3 restore: " + arrayOf("Off", "Light", "Medium", "Strong")[dsp.coerceIn(0, 3)] + " (tap to change)"
+            dspBtn?.visibility = if (external) View.GONE else View.VISIBLE
             playBtn?.text = if (playing) "⏸" else "▶"
             modeBtn?.text = if (external) "Source: other app ${j.optString("app")} (tap: built-in)"
                             else "Source: built-in player (tap: VLC / other app)"

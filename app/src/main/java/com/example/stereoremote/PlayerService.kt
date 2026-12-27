@@ -19,6 +19,8 @@ import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
@@ -33,7 +35,7 @@ const val SVC_TYPE = "_stereoremote._tcp."
 data class Track(val title: String, val artist: String, val uri: Uri)
 
 class PlayerService : Service() {
-    private var mp: MediaPlayer? = null
+    private var mp: Engine? = null
     private var tracks = listOf<Track>()
     private var index = -1
     private var server: Http? = null
@@ -100,24 +102,31 @@ class PlayerService : Service() {
         getSystemService(NsdManager::class.java).registerService(info, NsdManager.PROTOCOL_DNS_SD, listener)
     }
 
+    private val main = Handler(Looper.getMainLooper())
+
+    private fun dspLevel() = getSharedPreferences("p", 0).getInt("dsp", 0)
+
     @Synchronized
-    private fun playIndex(i: Int) {
+    private fun playIndex(i: Int, startMs: Int = 0, autoStart: Boolean = true) {
         if (tracks.isEmpty()) return
         index = ((i % tracks.size) + tracks.size) % tracks.size
         mp?.release()
         mp = null
+        val uri = tracks[index].uri
+        var made: Engine? = null
+        val done: () -> Unit = { main.post { if (mp === made) playIndex(index + 1) } }
         try {
-            mp = MediaPlayer().apply {
-                setAudioAttributes(AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
-                setDataSource(this@PlayerService, tracks[index].uri)
-                setOnCompletionListener { playIndex(index + 1) }
-                setOnErrorListener { _, _, _ -> playIndex(index + 1); true }
-                prepare()
-                start()
+            val lv = dspLevel()
+            val e: Engine = try {
+                if (lv > 0) DspEngine(this, uri, lv, done) else MpEngine(this, uri, done)
+            } catch (err: Exception) {
+                MpEngine(this, uri, done) // the DSP decoder could not open it: use the normal player
             }
-        } catch (e: Exception) { /* unplayable file: stay idle */ }
+            made = e
+            mp = e
+            if (startMs > 0) e.seekTo(startMs)
+            if (autoStart) e.start()
+        } catch (err: Exception) { /* unplayable file: stay idle */ }
     }
 
     @Synchronized
@@ -134,6 +143,7 @@ class PlayerService : Service() {
             .put("pos", m?.currentPosition ?: 0)
             .put("dur", m?.duration ?: 0)
             .put("external", false)
+            .put("dsp", dspLevel())
             .put("volume", am.getStreamVolume(AudioManager.STREAM_MUSIC) * 100 / am.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
             .toString()
     }
@@ -176,6 +186,12 @@ class PlayerService : Service() {
                 "/next" -> playIndex(index + 1)
                 "/prev" -> playIndex(index - 1)
                 "/playtrack" -> playIndex(p["i"]!!.toInt())
+                "/dsp" -> {
+                    val lv = p["level"]!!.toInt().coerceIn(0, 3)
+                    getSharedPreferences("p", 0).edit().putInt("dsp", lv).apply()
+                    val m = mp
+                    if (m != null && index >= 0) playIndex(index, m.currentPosition, m.isPlaying) else Unit
+                }
                 "/seek" -> mp?.seekTo(p["pos"]!!.toInt())
                 "/volume" -> {
                     val am = getSystemService(AudioManager::class.java)
@@ -235,6 +251,7 @@ class PlayerService : Service() {
             .put("dur", dur)
             .put("volume", am.getStreamVolume(AudioManager.STREAM_MUSIC) * 100 / am.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
             .put("external", true)
+            .put("dsp", dspLevel())
             .put("app", c?.packageName ?: "")
             .put("needsAccess", !hasAccess())
             .put("noSession", c == null)
