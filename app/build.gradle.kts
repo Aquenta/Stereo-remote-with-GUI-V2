@@ -5,6 +5,15 @@ plugins {
 android {
     namespace = "com.example.stereoremote"
     compileSdk = 34
+    // Fixed signing key: every build is signed the same way, so new versions install over old ones.
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+    }
     defaultConfig {
         applicationId = "com.example.stereoremote"
         minSdk = 26
