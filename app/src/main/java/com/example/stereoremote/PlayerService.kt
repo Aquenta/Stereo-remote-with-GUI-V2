@@ -105,6 +105,12 @@ class PlayerService : Service() {
     private val main = Handler(Looper.getMainLooper())
 
     private fun dspLevel() = getSharedPreferences("p", 0).getInt("dsp", 0)
+    private fun specOn() = getSharedPreferences("p", 0).getBoolean("spec", true)
+
+    private fun reopen() {
+        val m = mp
+        if (m != null && index >= 0) playIndex(index, m.currentPosition, m.isPlaying)
+    }
 
     @Synchronized
     private fun playIndex(i: Int, startMs: Int = 0, autoStart: Boolean = true) {
@@ -118,7 +124,7 @@ class PlayerService : Service() {
         try {
             val lv = dspLevel()
             val e: Engine = try {
-                if (lv > 0) DspEngine(this, uri, lv, done) else MpEngine(this, uri, done)
+                if (lv > 0 || specOn()) DspEngine(this, uri, lv, done) else MpEngine(this, uri, done)
             } catch (err: Exception) {
                 MpEngine(this, uri, done) // the DSP decoder could not open it: use the normal player
             }
@@ -144,12 +150,19 @@ class PlayerService : Service() {
             .put("dur", m?.duration ?: 0)
             .put("external", false)
             .put("dsp", dspLevel())
+            .put("spec", specOn())
             .put("volume", am.getStreamVolume(AudioManager.STREAM_MUSIC) * 100 / am.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
             .toString()
     }
 
     private fun handle(uri: String, p: Map<String, String>): String {
         synchronized(this) {
+            if (uri == "/spectrum") {
+                val a = IntArray(10)
+                val m = mp
+                if (!external() && m != null) m.bands(a)
+                return a.joinToString(",", "[", "]")
+            }
             if (uri == "/mode") {
                 val e = p["external"] == "1"
                 getSharedPreferences("p", 0).edit().putBoolean("external", e).apply()
@@ -189,8 +202,11 @@ class PlayerService : Service() {
                 "/dsp" -> {
                     val lv = p["level"]!!.toInt().coerceIn(0, 3)
                     getSharedPreferences("p", 0).edit().putInt("dsp", lv).apply()
-                    val m = mp
-                    if (m != null && index >= 0) playIndex(index, m.currentPosition, m.isPlaying) else Unit
+                    reopen()
+                }
+                "/spec" -> {
+                    getSharedPreferences("p", 0).edit().putBoolean("spec", p["on"] == "1").apply()
+                    reopen()
                 }
                 "/seek" -> mp?.seekTo(p["pos"]!!.toInt())
                 "/volume" -> {
@@ -252,6 +268,7 @@ class PlayerService : Service() {
             .put("volume", am.getStreamVolume(AudioManager.STREAM_MUSIC) * 100 / am.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
             .put("external", true)
             .put("dsp", dspLevel())
+            .put("spec", specOn())
             .put("app", c?.packageName ?: "")
             .put("needsAccess", !hasAccess())
             .put("noSession", c == null)

@@ -20,6 +20,9 @@ interface Engine {
     fun pause()
     fun seekTo(ms: Int)
     fun release()
+
+    /** Latest 10-band spectrum (0..100 each), lined up with what is being heard. false = no analyzer in this engine. */
+    fun bands(out: IntArray): Boolean = false
 }
 
 /** Normal Android playback (restoration off). */
@@ -58,6 +61,12 @@ class DspEngine(ctx: Context, uri: Uri, private val level: Int, private val onDo
     private lateinit var codec: MediaCodec
     private lateinit var track: AudioTrack
     private lateinit var dsp: Restorer
+    private lateinit var analyzer: SpectrumAnalyzer
+    @Volatile private var written = 0L
+    private val ringEnd = LongArray(256)
+    private val ringVal = Array(256) { IntArray(SpectrumAnalyzer.BANDS) }
+    private var ringCount = 0
+    private val ringLock = Any()
     private var rate = 44100
     private var inCh = 2
     private var durMs = 0
@@ -98,6 +107,7 @@ class DspEngine(ctx: Context, uri: Uri, private val level: Int, private val onDo
         durMs = if (fm.containsKey(MediaFormat.KEY_DURATION)) (fm.getLong(MediaFormat.KEY_DURATION) / 1000).toInt() else 0
         val br = if (fm.containsKey(MediaFormat.KEY_BIT_RATE)) fm.getInteger(MediaFormat.KEY_BIT_RATE) else 0
         dsp = Restorer(rate, level, cutoffForBitrate(br))
+        analyzer = SpectrumAnalyzer(rate)
 
         codec = MediaCodec.createDecoderByType(mime)
         codec.configure(fm, null, null, 0)
@@ -119,6 +129,34 @@ class DspEngine(ctx: Context, uri: Uri, private val level: Int, private val onDo
             .setBufferSizeInBytes(maxOf(minBuf * 4, rate * 2))
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
+    }
+
+    private fun pushRing(endFrame: Long, v: IntArray) {
+        synchronized(ringLock) {
+            val slot = ringCount % ringEnd.size
+            ringEnd[slot] = endFrame
+            System.arraycopy(v, 0, ringVal[slot], 0, v.size)
+            ringCount++
+        }
+    }
+
+    override fun bands(out: IntArray): Boolean {
+        out.fill(0)
+        if (!playing || !alive) return true
+        val played = try { (track.playbackHeadPosition - headBase).toLong() } catch (e: Exception) { return false }
+        synchronized(ringLock) {
+            val oldest = maxOf(0, ringCount - ringEnd.size)
+            var k = ringCount - 1
+            while (k >= oldest) {
+                val slot = k % ringEnd.size
+                if (ringEnd[slot] - 2048 <= played) { // window centre has reached the speaker
+                    System.arraycopy(ringVal[slot], 0, out, 0, out.size)
+                    return true
+                }
+                k--
+            }
+        }
+        return true
     }
 
     private fun cleanup() {
@@ -169,7 +207,6 @@ class DspEngine(ctx: Context, uri: Uri, private val level: Int, private val onDo
         var isFloat = false
         var fbuf = FloatArray(8192)
         var sbuf = ShortArray(8192)
-        var written = 0L
         try {
             while (alive && !outDone) {
                 val s = seekReqUs
@@ -183,6 +220,7 @@ class DspEngine(ctx: Context, uri: Uri, private val level: Int, private val onDo
                     headBase = track.playbackHeadPosition
                     posBaseUs = s
                     written = 0L
+                    synchronized(ringLock) { ringCount = 0 }
                     needBase = true
                     if (playing) track.play()
                 }
@@ -243,6 +281,7 @@ class DspEngine(ctx: Context, uri: Uri, private val level: Int, private val onDo
                             }
                         }
                         dsp.process(fbuf, frames, sbuf)
+                        analyzer.feed(sbuf, frames, written) { endFrame, v -> pushRing(endFrame, v) }
 
                         val total = frames * 2
                         var off = 0

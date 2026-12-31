@@ -99,6 +99,7 @@ class Restorer(fs: Int, level: Int, cutoffHz: Double) {
     private val left = Band(fs.toDouble(), cutoffHz)
     private val right = Band(fs.toDouble(), cutoffHz)
     private var seed = 12345
+    private val bypass = level <= 0
 
     private fun rnd(): Float {
         seed = seed * 1664525 + 1013904223
@@ -118,6 +119,10 @@ class Restorer(fs: Int, level: Int, cutoffHz: Double) {
     }
 
     fun process(inp: FloatArray, frames: Int, out: ShortArray) {
+        if (bypass) { // restoration off: exact, untouched conversion
+            for (k in 0 until frames * 2) out[k] = Math.round(inp[k] * 32768f).coerceIn(-32768, 32767).toShort()
+            return
+        }
         for (i in 0 until frames) {
             var a = inp[2 * i].toDouble()
             var b = inp[2 * i + 1].toDouble()
