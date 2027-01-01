@@ -4,20 +4,21 @@ import android.content.Context
 import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.RectF
-import android.graphics.Shader
 import android.graphics.Typeface
 import android.os.SystemClock
 import android.view.View
 
-/** 10-band analyzer drawn like a vacuum fluorescent display: glowing aqua segments, amber peak zone, ghost segments, glass mesh. */
+/**
+ * Spectrum display copied from the reference picture: black glass, cream horizontal segments (15 rows),
+ * floating peak-hold segment, red dotted +/- scales on both sides, 7 bands (63 Hz ... 15 kHz) and a RANGE column.
+ */
 class SpectrumView(ctx: Context) : View(ctx) {
-    private val bands = 10
-    var rows = 16
-        set(v) { field = v.coerceIn(8, 48); invalidate() }
-    private val labels = arrayOf("31", "63", "125", "250", "500", "1K", "2K", "4K", "8K", "16K")
+    private val bands = SpectrumAnalyzer.BANDS
+    private val rows = 15
+    private val names = arrayOf("63 Hz", "160 Hz", "400 Hz", "1 kHz", "2.5 kHz", "6.3 kHz", "15 kHz")
+    private val tiny = arrayOf("63", "160", "400", "1k", "2.5k", "6.3k", "15k")
 
     private val target = FloatArray(bands)
     private val level = FloatArray(bands)
@@ -26,56 +27,47 @@ class SpectrumView(ctx: Context) : View(ctx) {
     private var last = 0L
     private var lastData = 0L
 
-    /** Settings from the analyzer template. */
-    var holdMs = 1500L          // how long a peak marker stays
-    var fallSteps = 24f         // segments per second that bars and peaks fall
-    var sensDb = 0f             // shifts every reading up or down
+    /** Settings (hold time, fall speed, sensitivity) + the dB span of the display. */
+    var holdMs = 1500L
+    var fallSteps = 24f
+    var sensDb = 0f
+    var rangeDb = 40f
 
-    /** Small message shown on the glass (e.g. "ANALYZER OFF"). */
     var note: String? = null
         set(v) { field = v; invalidate() }
 
     private val d = resources.displayMetrics.density
-    private val aqua = Color.rgb(120, 255, 232)
-    private val amber = Color.rgb(255, 176, 64)
-    private val ghost = Color.rgb(10, 38, 34)
-    private val ghostAmber = Color.rgb(40, 28, 12)
+    private val cream = Color.rgb(244, 242, 214)
+    private val ghost = Color.rgb(30, 30, 22)
 
-    private val lit = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val glow = Paint(Paint.ANTI_ALIAS_FLAG).apply { maskFilter = BlurMaskFilter(7f * d, BlurMaskFilter.Blur.NORMAL) }
-    private val off = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val txt = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-        textAlign = Paint.Align.CENTER
-        textSize = 9f * d
-        color = Color.rgb(54, 170, 150)
+    private val lit = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = cream }
+    private val off = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = ghost }
+    private val glow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        maskFilter = BlurMaskFilter(6f * d, BlurMaskFilter.Blur.NORMAL)
+        color = Color.argb(105, 244, 242, 214)
     }
-    private val glass = Paint()
-    private val mesh = Paint().apply { color = Color.argb(70, 0, 0, 0); strokeWidth = 1f }
-    private var meshLines = FloatArray(0)
+    private val dotGlow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        maskFilter = BlurMaskFilter(4f * d, BlurMaskFilter.Blur.NORMAL)
+        color = Color.argb(150, 255, 45, 85)
+    }
+    private val dot = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(255, 45, 85) }
+    private val txt = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = Typeface.DEFAULT_BOLD
+        color = Color.WHITE
+    }
     private val seg = RectF()
 
     init { setLayerType(LAYER_TYPE_SOFTWARE, null) }
 
+    /** v = 0..100 per band as delivered by the analyzer (0 = silence, 100 = -10 dB). */
     fun setLevels(v: IntArray) {
+        val lowEdge = -32f - rangeDb / 2f   // the "0" mark sits at -32 dB, the scale spans rangeDb around it
         for (i in 0 until bands) {
             val raw = v.getOrElse(i) { 0 }
-            target[i] = (if (raw == 0) 0f else (raw + sensDb * 100f / 70f) / 100f).coerceIn(0f, 1f)
+            target[i] = if (raw <= 0) 0f else (((raw * 0.7f - 80f) + sensDb - lowEdge) / rangeDb).coerceIn(0f, 1f)
         }
         lastData = SystemClock.uptimeMillis()
         postInvalidateOnAnimation()
-    }
-
-    override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
-        glass.shader = LinearGradient(0f, 0f, 0f, h.toFloat(), Color.rgb(4, 14, 13), Color.rgb(1, 6, 6), Shader.TileMode.CLAMP)
-        // fine anode-mesh over the whole glass
-        val step = 3f * d
-        val lines = ArrayList<Float>()
-        var x = 0f
-        while (x < w) { lines.add(x); lines.add(0f); lines.add(x); lines.add(h.toFloat()); x += step }
-        var y = 0f
-        while (y < h) { lines.add(0f); lines.add(y); lines.add(w.toFloat()); lines.add(y); y += step }
-        meshLines = lines.toFloatArray()
     }
 
     override fun onDraw(c: Canvas) {
@@ -84,8 +76,8 @@ class SpectrumView(ctx: Context) : View(ctx) {
         last = now
         if (now - lastData > 1500) for (i in 0 until bands) target[i] = 0f
 
-        var moving = false
         val fall = dt * fallSteps / rows / 1000f
+        var moving = false
         for (i in 0 until bands) {
             level[i] = if (target[i] >= level[i]) target[i] else maxOf(target[i], level[i] - fall)
             if (level[i] >= peak[i]) {
@@ -99,49 +91,76 @@ class SpectrumView(ctx: Context) : View(ctx) {
 
         val w = width.toFloat()
         val h = height.toFloat()
-        c.drawRoundRect(0f, 0f, w, h, 8f * d, 8f * d, glass)
+        c.drawColor(Color.BLACK)
 
-        val pad = 10f * d
-        txt.textSize = (h * 0.055f).coerceIn(9f * d, 18f * d)
-        val labelH = txt.textSize * 1.6f
-        val areaTop = pad
-        val areaBottom = h - labelH - 4f * d
-        val bandW = (w - 2 * pad) / bands
-        val barW = bandW * 0.74f
-        val segH = (areaBottom - areaTop) / rows
-        val gap = maxOf(2f, segH * 0.22f)
+        val ls = (h * 0.075f).coerceIn(9f * d, 22f * d)       // label size
+        txt.textSize = ls
+        val top = ls * 0.9f
+        val areaH = h - top - ls * 1.9f
+        val pitch = areaH / rows
+        val segH = pitch * 0.56f
+        val left = ls * 4.3f
+        val right = w - ls * 4.3f
+        val colPitch = (right - left) / (bands + 1)
+        val barW = colPitch * 0.76f
+        val compact = colPitch < 46f * d
+        fun rowY(r: Int) = top + areaH - (r + 0.5f) * pitch
 
-        for (i in 0 until bands) {
-            val x0 = pad + i * bandW + (bandW - barW) / 2f
-            val n = (level[i] * rows + 0.5f).toInt().coerceIn(0, rows)
-            val pk = (peak[i] * rows).toInt().coerceIn(0, rows)
-            for (r in 0 until rows) {
-                val bottom = areaBottom - r * segH
-                seg.set(x0, bottom - segH + gap, x0 + barW, bottom)
-                val hot = r >= rows - maxOf(2, rows / 8)
-                val isLit = r < n
-                val isPeak = pk >= 1 && r == pk - 1 && !isLit
-                if (isLit || isPeak) {
-                    val col = if (hot) amber else aqua
-                    val bright = if (isPeak) Color.rgb(230, 255, 248) else col
-                    glow.color = Color.argb(120, Color.red(col), Color.green(col), Color.blue(col))
-                    c.drawRoundRect(seg, 1.5f * d, 1.5f * d, glow)
-                    lit.color = bright
-                    c.drawRoundRect(seg, 1.5f * d, 1.5f * d, lit)
-                } else {
-                    off.color = if (hot) ghostAmber else ghost
-                    c.drawRoundRect(seg, 1.5f * d, 1.5f * d, off)
-                }
+        // red dotted scales + labels
+        val half = (rangeDb / 2f).toInt()
+        val lx = left - ls * 0.9f
+        val rx = right + ls * 0.9f
+        txt.textAlign = Paint.Align.RIGHT
+        c.drawText("+$half", lx - ls * 0.7f, rowY(rows - 1) + ls * 0.35f, txt)
+        c.drawText("0", lx - ls * 0.7f, rowY(7) + ls * 0.35f, txt)
+        c.drawText("\u2212$half", lx - ls * 0.7f, rowY(0) + ls * 0.35f, txt)
+        txt.textAlign = Paint.Align.LEFT
+        c.drawText("+$half", rx + ls * 0.7f, rowY(rows - 1) + ls * 0.35f, txt)
+        c.drawText("0", rx + ls * 0.7f, rowY(7) + ls * 0.35f, txt)
+        c.drawText("\u2212$half", rx + ls * 0.7f, rowY(0) + ls * 0.35f, txt)
+        for (r in 0 until rows) {
+            val big = r == 0 || r == 7 || r == rows - 1
+            val rad = pitch * (if (big) 0.30f else 0.14f)
+            for (x in floatArrayOf(lx, rx)) {
+                c.drawCircle(x, rowY(r), rad * 1.9f, dotGlow)
+                c.drawCircle(x, rowY(r), rad, dot)
             }
-            c.drawText(labels[i], pad + i * bandW + bandW / 2f, h - 4f * d, txt)
         }
 
-        note?.let {
-            txt.textAlign = Paint.Align.CENTER
-            c.drawText(it, w / 2f, areaTop + (areaBottom - areaTop) / 2f, txt)
+        // the 7 bars
+        txt.textAlign = Paint.Align.CENTER
+        for (b in 0 until bands) {
+            val x0 = left + b * colPitch + (colPitch - barW) / 2f
+            val n = (level[b] * rows + 0.5f).toInt().coerceIn(0, rows)
+            val pk = (peak[b] * rows + 0.5f).toInt().coerceIn(0, rows)
+            if (n > 0) {
+                seg.set(x0, rowY(n - 1) - segH / 2f, x0 + barW, rowY(0) + segH / 2f)
+                c.drawRoundRect(seg, 2f * d, 2f * d, glow)
+            }
+            for (r in 0 until rows) {
+                val yc = rowY(r)
+                seg.set(x0, yc - segH / 2f, x0 + barW, yc + segH / 2f)
+                val on = r < n || (pk >= 1 && r == pk - 1)
+                c.drawRoundRect(seg, 1f * d, 1f * d, if (on) lit else off)
+            }
+            c.drawText(if (compact) tiny[b] else names[b], left + b * colPitch + colPitch / 2f, h - ls * 0.5f, txt)
         }
-        c.drawLines(meshLines, mesh)
 
+        // RANGE column: four dashed sub-columns, filled up to the selected range (60 dB = full)
+        val cx0 = left + bands * colPitch + (colPitch - barW) / 2f
+        val sp = barW / 4f
+        val litRows = (rangeDb / 60f * rows + 0.5f).toInt().coerceIn(1, rows)
+        for (s in 0 until 4) {
+            for (r in 0 until rows) {
+                val xs = cx0 + s * sp + sp * 0.17f
+                seg.set(xs, rowY(r) - segH / 2f, xs + sp * 0.66f, rowY(r) + segH / 2f)
+                val on = r < litRows && !(s % 2 == 1 && r % 2 == 1)
+                c.drawRoundRect(seg, 1f * d, 1f * d, if (on) lit else off)
+            }
+        }
+        c.drawText(if (compact) "RNG" else "RANGE", left + bands * colPitch + colPitch / 2f, h - ls * 0.5f, txt)
+
+        note?.let { c.drawText(it, w / 2f, top + areaH / 2f, txt) }
         if (moving) postInvalidateOnAnimation()
     }
 }

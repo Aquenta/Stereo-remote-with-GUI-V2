@@ -35,7 +35,7 @@ const val SVC_TYPE = "_stereoremote._tcp."
 data class Track(val title: String, val artist: String, val uri: Uri)
 
 class PlayerService : Service() {
-    private var mp: Engine? = null
+    @Volatile private var mp: Engine? = null
     private var tracks = listOf<Track>()
     private var index = -1
     private var server: Http? = null
@@ -64,6 +64,7 @@ class PlayerService : Service() {
         wifi = (applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager)
             .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "stereo:wf").apply { acquire() }
 
+        Shared.service = this
         loadTracks()
         server = Http().also { it.start() }
         registerNsd()
@@ -104,8 +105,31 @@ class PlayerService : Service() {
 
     private val main = Handler(Looper.getMainLooper())
 
+    // ---------- analyzer display on this (stereo) phone ----------
+    fun isExternal() = external()
+
+    /** Latest spectrum of what this phone is playing (used by the on-screen display). */
+    fun bandsNow(out: IntArray): Boolean {
+        val m = mp
+        return if (m != null && !external()) m.bands(out) else false
+    }
+
+    /** Switched on from the remote: plays through the analyzing engine and brings the display to the front. */
+    fun setAnalyzer(on: Boolean) {
+        if (Shared.analyzerOn == on) return
+        Shared.analyzerOn = on
+        reopen()
+        if (on) {
+            try {
+                startActivity(
+                    Intent(this, MainActivity::class.java)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+                )
+            } catch (e: Exception) { /* no permission to open it from the background: it appears when the app is opened */ }
+        }
+    }
+
     private fun dspLevel() = getSharedPreferences("p", 0).getInt("dsp", 0)
-    private fun specOn() = getSharedPreferences("p", 0).getBoolean("spec", true)
 
     private fun reopen() {
         val m = mp
@@ -124,7 +148,7 @@ class PlayerService : Service() {
         try {
             val lv = dspLevel()
             val e: Engine = try {
-                if (lv > 0 || specOn()) DspEngine(this, uri, lv, done) else MpEngine(this, uri, done)
+                if (lv > 0 || Shared.analyzerOn) DspEngine(this, uri, lv, done) else MpEngine(this, uri, done)
             } catch (err: Exception) {
                 MpEngine(this, uri, done) // the DSP decoder could not open it: use the normal player
             }
@@ -150,15 +174,29 @@ class PlayerService : Service() {
             .put("dur", m?.duration ?: 0)
             .put("external", false)
             .put("dsp", dspLevel())
-            .put("spec", specOn())
+            .put("ana", Shared.analyzerOn)
+            .put("anaShown", Shared.analyzerShown)
             .put("volume", am.getStreamVolume(AudioManager.STREAM_MUSIC) * 100 / am.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
             .toString()
     }
 
     private fun handle(uri: String, p: Map<String, String>): String {
         synchronized(this) {
+            if (uri == "/analyzer") {
+                setAnalyzer(p["on"] == "1")
+                return status()
+            }
+            if (uri == "/anaset") {
+                val e = getSharedPreferences("p", 0).edit()
+                p["hold"]?.toIntOrNull()?.let { e.putInt("hold", it) }
+                p["fall"]?.toIntOrNull()?.let { e.putInt("fall", it) }
+                p["sens"]?.toIntOrNull()?.let { e.putInt("sens", it) }
+                p["range"]?.toIntOrNull()?.let { e.putInt("range", it) }
+                e.apply()
+                return status()
+            }
             if (uri == "/spectrum") {
-                val a = IntArray(10)
+                val a = IntArray(SpectrumAnalyzer.BANDS)
                 val m = mp
                 if (!external() && m != null) m.bands(a)
                 return a.joinToString(",", "[", "]")
@@ -202,10 +240,6 @@ class PlayerService : Service() {
                 "/dsp" -> {
                     val lv = p["level"]!!.toInt().coerceIn(0, 3)
                     getSharedPreferences("p", 0).edit().putInt("dsp", lv).apply()
-                    reopen()
-                }
-                "/spec" -> {
-                    getSharedPreferences("p", 0).edit().putBoolean("spec", p["on"] == "1").apply()
                     reopen()
                 }
                 "/seek" -> mp?.seekTo(p["pos"]!!.toInt())
@@ -268,7 +302,8 @@ class PlayerService : Service() {
             .put("volume", am.getStreamVolume(AudioManager.STREAM_MUSIC) * 100 / am.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
             .put("external", true)
             .put("dsp", dspLevel())
-            .put("spec", specOn())
+            .put("ana", Shared.analyzerOn)
+            .put("anaShown", Shared.analyzerShown)
             .put("app", c?.packageName ?: "")
             .put("needsAccess", !hasAccess())
             .put("noSession", c == null)
@@ -283,6 +318,9 @@ class PlayerService : Service() {
     }
 
     override fun onDestroy() {
+        Shared.service = null
+        Shared.analyzerOn = false
+        Shared.analyzerShown = false
         server?.stop()
         try { reg?.let { getSystemService(NsdManager::class.java).unregisterService(it) } } catch (e: Exception) {}
         mp?.release()

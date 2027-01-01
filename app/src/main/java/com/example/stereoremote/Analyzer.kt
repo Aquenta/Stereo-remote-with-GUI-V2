@@ -6,17 +6,17 @@ import kotlin.math.log10
 import kotlin.math.sin
 
 /**
- * 10-band octave spectrum analyzer (31 Hz ... 16 kHz).
+ * 7-band spectrum analyzer (63 Hz ... 15 kHz, as on the reference display).
  * Feed it the stereo 16-bit audio that is about to be played; every 1024 frames it reports one
  * reading (10 values, 0..100) together with the frame number it belongs to, so the display can be
  * lined up with what is actually coming out of the speakers.
  */
 class SpectrumAnalyzer(private val fs: Int) {
     companion object {
-        const val BANDS = 10
+        const val BANDS = 7
         private const val N = 4096
         private const val HOP = 1024
-        private val CENTERS = doubleArrayOf(31.5, 63.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0)
+        private val CENTERS = doubleArrayOf(63.0, 160.0, 400.0, 1000.0, 2500.0, 6300.0, 15000.0)
     }
 
     private val win = DoubleArray(N) { 0.5 - 0.5 * cos(2.0 * PI * it / N) }
@@ -32,10 +32,11 @@ class SpectrumAnalyzer(private val fs: Int) {
     private var sinceHop = 0
 
     init {
-        val root2 = Math.sqrt(2.0)
         for (b in 0 until BANDS) {
-            val l = Math.ceil(CENTERS[b] / root2 * N / fs).toInt().coerceAtLeast(1)
-            val h = Math.floor(CENTERS[b] * root2 * N / fs).toInt().coerceAtMost(N / 2)
+            val fl = if (b == 0) CENTERS[0] / Math.sqrt(CENTERS[1] / CENTERS[0]) else Math.sqrt(CENTERS[b - 1] * CENTERS[b])
+            val fh = if (b == BANDS - 1) fs / 2.0 else Math.sqrt(CENTERS[b] * CENTERS[b + 1])
+            val l = Math.ceil(fl * N / fs).toInt().coerceAtLeast(1)
+            val h = Math.floor(fh * N / fs).toInt().coerceAtMost(N / 2)
             lo[b] = l
             hi[b] = maxOf(l, h)
         }
@@ -66,7 +67,7 @@ class SpectrumAnalyzer(private val fs: Int) {
             var e = 0.0
             for (k in lo[b]..hi[b]) e += re[k] * re[k] + im[k] * im[k]
             val msq = 2.0 * e / (N * winPow)                 // mean-square inside the band
-            val db = 10.0 * log10(msq / 0.5 + 1e-12) + 1.5 * b // 0 dB = full-scale sine, +1.5 dB/band tilt
+            val db = 10.0 * log10(msq / 0.5 + 1e-12) + 2.0 * b // 0 dB = full-scale sine, +2 dB/band tilt
             out[b] = (((db + 80.0) / 70.0).coerceIn(0.0, 1.0) * 100.0).toInt()
         }
     }

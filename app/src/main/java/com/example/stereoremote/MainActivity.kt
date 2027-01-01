@@ -34,9 +34,12 @@ class MainActivity : Activity() {
     private var host = ""
     private var polling = false
     private var pollGen = 0
-    private var fsTitle: TextView? = null
-    private var specSw: Switch? = null
+    private var anaSw: Switch? = null
     private var swBusy = false
+    private var tickN = 0
+    private val anaTick = object : Runnable {
+        override fun run() { playerAnalyzerTick(); ui.postDelayed(this, 40) }
+    }
     private var dragging = false
     private var playing = false
     private var external = false
@@ -44,8 +47,9 @@ class MainActivity : Activity() {
     private var modeBtn: Button? = null
     private var dspBtn: Button? = null
     private var dsp = 0
-    private var specBtn: Button? = null
-    private var spec = true
+    private var anaBtn: Button? = null
+    private var ana = false
+    private var anaShown = false
     private var vfd: SpectrumView? = null
     @Volatile private var specGen = 0
     private var reloadTracks: (() -> Unit)? = null
@@ -90,11 +94,15 @@ class MainActivity : Activity() {
         if (active != null) { host = active; showControls() } else showHome()
     }
 
-    override fun onDestroy() { stopAll(); super.onDestroy() }
-    override fun onPause() { stopSpectrum(); super.onPause() }
-    override fun onResume() { super.onResume(); if (screen == "controls" || screen == "analyzer" || screen == "fullscan") startSpectrum() }
+    override fun onDestroy() { Shared.analyzerShown = false; stopAll(); super.onDestroy() }
+    override fun onPause() { stopSpectrum(); ui.removeCallbacks(anaTick); super.onPause() }
+    override fun onResume() {
+        super.onResume()
+        if (screen == "analyzer") startSpectrum()
+        ui.post(anaTick)
+    }
     @Deprecated("") override fun onBackPressed() {
-        if (screen == "fullscan") { exitFullAnalyzer(); return }
+        if (screen == "pana") { Shared.service?.setAnalyzer(false); return }
         if (screen == "analyzer") { showControls(); return }
         if (screen == "controls") stopService(Intent(this, RemoteService::class.java))
         if (screen != "home") showHome() else super.onBackPressed()
@@ -119,6 +127,9 @@ class MainActivity : Activity() {
         r.addView(label("Address: ${localIp()}:$PORT\nMusic keeps playing with the screen off. Keep this phone plugged in and on Wi-Fi."))
         r.addView(btn("Allow background running (battery)") {
             startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+        })
+        r.addView(btn("Allow display over other apps (lets the remote open the analyzer)") {
+            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
         })
         r.addView(label("To control VLC or another music app instead of the built-in player:"))
         r.addView(btn("1) Allow restricted settings (Android 13+)") {
@@ -229,15 +240,13 @@ class MainActivity : Activity() {
     // ---------- Remote: controls ----------
     private fun showControls() {
         screen = "controls"
+        stopSpectrum()
+        vfd = null
         val r = root()
         titleTv = label("Connecting…", 20f).also { r.addView(it) }
-        val vf = SpectrumView(this)
-        vfd = vf
-        applyAnalyzerPrefs(vf)
-        r.addView(vf, LinearLayout.LayoutParams(MATCH_PARENT, dp(130)))
         val mb = btn("Source") { http("/mode?external=${if (external) 0 else 1}") { reloadTracks?.invoke() } }
         val db = btn("Restore") { http("/dsp?level=${(dsp + 1) % 4}") }
-        val sp = btn("Spectrum") { http("/spec?on=${if (spec) 0 else 1}") }
+        val sp = btn("Analyzer") { http("/analyzer?on=${if (ana) 0 else 1}") }
         val opts = LinearLayout(this)
         for (b in listOf(mb, db, sp)) {
             b.textSize = 11f
@@ -245,10 +254,10 @@ class MainActivity : Activity() {
             opts.addView(b, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         }
         r.addView(opts)
-        r.addView(btn("Analyzer: full screen & settings") { showAnalyzerSetup() })
+        r.addView(btn("Analyzer settings") { showAnalyzerSetup() })
         modeBtn = mb
         dspBtn = db
-        specBtn = sp
+        anaBtn = sp
 
         seek = SeekBar(this).also { sb ->
             sb.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
@@ -294,7 +303,7 @@ class MainActivity : Activity() {
         reloadTracks?.invoke()
         polling = true
         poll(++pollGen)
-        startSpectrum()
+        pushAnalyzerSettings()
     }
 
     private fun poll(g: Int) {
@@ -304,18 +313,15 @@ class MainActivity : Activity() {
             playing = j.getBoolean("playing")
             external = j.optBoolean("external")
             dsp = j.optInt("dsp")
-            spec = j.optBoolean("spec", true)
+            ana = j.optBoolean("ana")
+            anaShown = j.optBoolean("anaShown")
             dspBtn?.text = if (external) "Restore: n/a"
                            else "Restore: " + arrayOf("Off", "Light", "Medium", "Strong")[dsp.coerceIn(0, 3)]
             dspBtn?.alpha = if (external) 0.4f else 1f
-            specBtn?.text = if (external) "Spectrum: n/a" else "Spectrum: " + (if (spec) "On" else "Off")
-            specBtn?.alpha = if (external) 0.4f else 1f
-            specSw?.let { if (it.isChecked != spec) { swBusy = true; it.isChecked = spec; swBusy = false } }
-            vfd?.note = when {
-                external -> "NO ANALYSIS FOR OTHER APPS"
-                !spec -> "ANALYZER OFF"
-                else -> null
-            }
+            anaBtn?.text = "Analyzer: " + (if (!ana) "OFF" else if (anaShown) "ON" else "ON...")
+            anaSw?.let { if (it.isChecked != ana) { swBusy = true; it.isChecked = ana; swBusy = false } }
+            val nn = if (external) "NO ANALYSIS FOR OTHER APPS" else null
+            if (vfd?.note != nn) vfd?.note = nn
             playBtn?.text = if (playing) "⏸" else "▶"
             modeBtn?.text = if (external) "Source: other app" else "Source: built-in"
             val title = j.getString("title")
@@ -327,7 +333,6 @@ class MainActivity : Activity() {
                 else -> "$title\n${j.getString("artist")}"
             }
             titleTv?.text = shown
-            fsTitle?.text = shown.replace("\n", "  -  ").uppercase()
             if (!dragging) {
                 seek?.max = j.getInt("dur"); seek?.progress = j.getInt("pos")
                 vol?.progress = j.getInt("volume")
@@ -336,12 +341,19 @@ class MainActivity : Activity() {
         ui.postDelayed({ poll(g) }, 1000)
     }
 
-    // ---------- Analyzer: settings screen + full-screen landscape display ----------
+    // ---------- Analyzer: settings (remote) ----------
     private fun applyAnalyzerPrefs(v: SpectrumView) {
         val p = getSharedPreferences("p", 0)
         v.holdMs = p.getInt("hold", 1500).toLong()
         v.fallSteps = p.getInt("fall", 24).toFloat()
         v.sensDb = p.getInt("sens", 0).toFloat()
+        v.rangeDb = p.getInt("range", 40).toFloat()
+    }
+
+    /** The display runs on the stereo phone, so the settings chosen here are sent over to it. */
+    private fun pushAnalyzerSettings() {
+        val p = getSharedPreferences("p", 0)
+        http("/anaset?hold=${p.getInt("hold", 1500)}&fall=${p.getInt("fall", 24)}&sens=${p.getInt("sens", 0)}&range=${p.getInt("range", 40)}")
     }
 
     private fun setting(title: String, max: Int, start: Int, fmt: (Int) -> String, onChange: (Int) -> Unit): LinearLayout {
@@ -356,7 +368,7 @@ class MainActivity : Activity() {
                 if (u) onChange(p)
             }
             override fun onStartTrackingTouch(s: SeekBar) {}
-            override fun onStopTrackingTouch(s: SeekBar) {}
+            override fun onStopTrackingTouch(s: SeekBar) { pushAnalyzerSettings() }
         })
         box.addView(tv)
         box.addView(sb)
@@ -367,17 +379,18 @@ class MainActivity : Activity() {
         screen = "analyzer"
         val r = root()
         r.addView(label("Spectrum analyzer", 22f))
+        r.addView(label("Runs on the stereo phone: full screen, landscape, 25% brightness, showing the sound that phone is playing."))
         val sw = Switch(this)
-        sw.text = "Spectrum analyzer enabled"
+        sw.text = "Analyzer on the stereo phone"
         sw.textSize = 16f
-        sw.isChecked = spec
-        sw.setOnCheckedChangeListener { _, on -> if (!swBusy) http("/spec?on=${if (on) 1 else 0}") }
-        specSw = sw
+        sw.isChecked = ana
+        sw.setOnCheckedChangeListener { _, on -> if (!swBusy) http("/analyzer?on=${if (on) 1 else 0}") }
+        anaSw = sw
         r.addView(sw)
         val v = SpectrumView(this)
         applyAnalyzerPrefs(v)
         vfd = v
-        r.addView(v, LinearLayout.LayoutParams(MATCH_PARENT, dp(130)))
+        r.addView(v, LinearLayout.LayoutParams(MATCH_PARENT, dp(150)))
         val prefs = getSharedPreferences("p", 0)
         r.addView(setting("Hold time", 50, prefs.getInt("hold", 1500) / 100, { "%.1f s".format(it / 10.0) }) {
             prefs.edit().putInt("hold", it * 100).apply(); applyAnalyzerPrefs(v)
@@ -388,50 +401,62 @@ class MainActivity : Activity() {
         r.addView(setting("Sensitivity", 40, prefs.getInt("sens", 0) + 20, { "${if (it > 20) "+" else ""}${it - 20} dB" }) {
             prefs.edit().putInt("sens", it - 20).apply(); applyAnalyzerPrefs(v)
         })
-        r.addView(btn("START FULL SCREEN (landscape, 25% brightness)") { enterFullAnalyzer() })
+        r.addView(setting("Range", 8, (prefs.getInt("range", 40) - 20) / 5, { "${20 + 5 * it} dB (+/-${(20 + 5 * it) / 2})" }) {
+            prefs.edit().putInt("range", 20 + 5 * it).apply(); applyAnalyzerPrefs(v)
+        })
         r.addView(btn("Back") { showControls() })
+        startSpectrum()
     }
 
-    private fun enterFullAnalyzer() {
-        screen = "fullscan"
-        if (!spec) http("/spec?on=1")
+    // ---------- Analyzer: the display on the STEREO phone ----------
+    private fun playerAnalyzerTick() {
+        val svc = Shared.service ?: return
+        if (Shared.analyzerOn && screen != "pana") enterPlayerAnalyzer()
+        else if (!Shared.analyzerOn && screen == "pana") exitPlayerAnalyzer()
+        if (screen == "pana") {
+            val v = vfd ?: return
+            val a = IntArray(SpectrumAnalyzer.BANDS)
+            svc.bandsNow(a)
+            v.setLevels(a)
+            val nn = if (svc.isExternal()) "NO ANALYSIS FOR OTHER APPS" else null
+            if (v.note != nn) v.note = nn
+            if (++tickN % 25 == 0) applyAnalyzerPrefs(v)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun enterPlayerAnalyzer() {
+        screen = "pana"
+        Shared.analyzerShown = true
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         val lp = window.attributes
         lp.screenBrightness = 0.25f
         window.attributes = lp
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        @Suppress("DEPRECATION")
+        if (Build.VERSION.SDK_INT >= 27) { setShowWhenLocked(true); setTurnScreenOn(true) }
+        else window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON)
         window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
             View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.BLACK) }
-        val t = TextView(this).apply {
-            typeface = Typeface.MONOSPACE
-            setTextColor(Color.rgb(120, 255, 232))
-            textSize = 14f
-            setPadding(dp(16), dp(8), dp(16), dp(2))
-        }
-        fsTitle = t
         val v = SpectrumView(this)
-        v.rows = 24
         applyAnalyzerPrefs(v)
         vfd = v
-        box.addView(t, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        box.addView(v, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
-        box.setOnClickListener { exitFullAnalyzer() }
-        v.setOnClickListener { exitFullAnalyzer() }
-        setContentView(box)
+        v.setOnClickListener { Shared.service?.setAnalyzer(false) }
+        setContentView(v)
     }
 
-    private fun exitFullAnalyzer() {
-        fsTitle = null
+    @Suppress("DEPRECATION")
+    private fun exitPlayerAnalyzer() {
+        Shared.analyzerShown = false
+        vfd = null
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         val lp = window.attributes
         lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
         window.attributes = lp
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        @Suppress("DEPRECATION")
+        if (Build.VERSION.SDK_INT >= 27) { setShowWhenLocked(false); setTurnScreenOn(false) }
+        else window.clearFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON)
         window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
-        showAnalyzerSetup()
+        showPlayer()
     }
 
     private fun startSpectrum() {
@@ -443,7 +468,7 @@ class MainActivity : Activity() {
                     val c = URL("http://$h:$PORT/spectrum").openConnection() as HttpURLConnection
                     c.connectTimeout = 1000; c.readTimeout = 1000
                     val a = JSONArray(c.inputStream.bufferedReader().readText())
-                    val v = IntArray(10) { a.optInt(it) }
+                    val v = IntArray(SpectrumAnalyzer.BANDS) { a.optInt(it) }
                     ui.post { if (gen == specGen) vfd?.setLevels(v) }
                 } catch (e: Exception) {
                     Thread.sleep(400)
